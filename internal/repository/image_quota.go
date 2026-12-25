@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
@@ -123,8 +124,9 @@ func eligibleImageAccounts(db *gorm.DB, filter ImageSelectFilter) *gorm.DB {
 	return q
 }
 
-// AcquireImageAccount 在事务外筛选候选号，再以单条带完整条件与 CAS 冷却快照的原子 UPDATE 抢占槽位，
-// 避免 SQLite DEFERRED 读升级写锁触发 SQLITE_BUSY，同时严格保证过期探活仅允许单并发进入。
+// AcquireImageAccount 在事务外筛出仍有并发槽位的候选号并随机挑一个，再以单条带完整条件与
+// CAS 冷却快照的原子 UPDATE 抢占槽位，避免并发任务总是堆到前几个账号；同时避免 SQLite
+// DEFERRED 读升级写锁触发 SQLITE_BUSY，并严格保证过期探活仅允许单并发进入。
 func (r *Repository) AcquireImageAccount(ctx context.Context, filter ImageSelectFilter, concurrency int) (ImageLease, bool, error) {
 	filter = filter.normalized()
 	concurrency = max(1, concurrency)
@@ -136,12 +138,17 @@ func (r *Repository) AcquireImageAccount(ctx context.Context, filter ImageSelect
 		UploadCooldownUntil int64
 	}
 	db := eligibleImageAccounts(r.db.WithContext(ctx).Model(&Account{}), filter)
+	// 只保留“有资源”的账号：探活态（冷却已过期但尚未验证）必须完全空闲，普通账号允许 image_inflight < concurrency。
 	if err := db.Select("id", "is_codex", "image_cooldown_until", "upload_cooldown_until").
-		Order("image_inflight ASC, COALESCE(last_used_at, '') ASC, id ASC").
-		Limit(100).
+		Where("((image_cooldown_until > 0 AND image_inflight = 0) OR (image_cooldown_until <= 0 AND image_inflight < ?))", concurrency).
 		Find(&candidates).Error; err != nil {
 		return ImageLease{}, false, err
 	}
+	if len(candidates) == 0 {
+		return ImageLease{}, false, nil
+	}
+	// 候选内均匀随机，保证每个有资源的账号机会均等；被并发抢满的账号会在下面 CAS 失败后顺延到其他随机候选。
+	rand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 
 	nowStr := time.Unix(filter.NowUnix, 0).UTC().Format(time.RFC3339)
 	for _, c := range candidates {
