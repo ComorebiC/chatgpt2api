@@ -26,3 +26,7 @@ debug
 .claude
 artifacts
 .DS_Store
+
+# AI Context & Local Progress
+进度.md
+项目AGENT.md
